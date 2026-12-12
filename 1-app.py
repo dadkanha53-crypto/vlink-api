@@ -6,7 +6,7 @@ import os, re, json, time, shutil, hashlib, threading, mimetypes, urllib.parse, 
 from typing import Optional
 
 from fastapi import FastAPI, Request, Query
-from fastapi.responses import JSONResponse, StreamingResponse, FileResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, StreamingResponse, FileResponse, PlainTextResponse, RedirectResponse
 import yt_dlp
 
 CACHE_DIR = os.environ.get("VDL_CACHE", "/tmp/vdl-cache")
@@ -57,6 +57,46 @@ def friendly_error(msg: str):
     return "Could not read this link: " + msg.strip().splitlines()[0][:300]
 
 
+def head_info(url):
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            ct = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            n = int(r.headers.get("Content-Length") or 0)
+            return ct, n
+    except Exception:
+        return "", 0
+
+
+MEDIA_TYPES = ("video/", "audio/", "application/mp4", "application/octet-stream", "application/x-mpegurl")
+
+
+def direct_result(url):
+    ct, size = head_info(url)
+    if not ct.startswith(MEDIA_TYPES) and ct not in ("application/octet-stream",):
+        return None
+    ext = "mp4"
+    for e in ("mp4", "webm", "mkv", "mov", "m4a", "mp3"):
+        if url.lower().split("?")[0].endswith("." + e):
+            ext = e
+    name = url.split("?")[0].rstrip("/").rsplit("/", 1)[-1] or "video"
+    return {
+        "ok": True,
+        "title": name,
+        "duration": None,
+        "duration_text": "",
+        "thumbnail": None,
+        "uploader": "",
+        "platform": "direct file",
+        "webpage_url": url,
+        "is_live": False,
+        "formats": [{"format_spec": "direct", "kind": "audio" if ext in ("m4a", "mp3") else "video",
+                     "height": 0, "label": "Original", "container": ext, "codec": "",
+                     "fps": None, "size_bytes": size or None, "size_text": human_size(size),
+                     "needs_merge": False, "protocol": "https"}],
+    }
+
+
 def probe(url: str):
     opts = dict(BASE_OPTS)
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -90,15 +130,17 @@ def pick_formats(info):
         if vcodec != "none" and acodec != "none":
             # progressive single file: best of its kind per height
             if height and (height not in progressive or (size or 0) > (progressive[height]["size"] or 0)):
-                progressive[height] = {"id": f["format_id"], "size": size, "ext": f.get("ext"), "codec": vcodec,
-                                       "height": height, "fps": f.get("fps"), "tbr": f.get("tbr")}
+                progressive[height] = {"id": f.get("format_id") or "0", "size": size, "ext": f.get("ext"), "codec": vcodec,
+                                       "height": height, "fps": f.get("fps"), "tbr": f.get("tbr"),
+                                       "proto": f.get("protocol") or ""}
         elif vcodec != "none":
             cur = videos.get(height)
             if cur is None or (f.get("tbr") or 0) > (cur.get("tbr") or 0):
-                videos[height] = {"id": f["format_id"], "size": size, "ext": f.get("ext"), "codec": vcodec,
-                                  "height": height, "fps": f.get("fps"), "tbr": f.get("tbr")}
+                videos[height] = {"id": f.get("format_id") or "0", "size": size, "ext": f.get("ext"), "codec": vcodec,
+                                  "height": height, "fps": f.get("fps"), "tbr": f.get("tbr"),
+                                  "proto": f.get("protocol") or ""}
         elif acodec != "none":
-            audios.append({"id": f["format_id"], "size": size, "ext": f.get("ext"), "codec": acodec,
+            audios.append({"id": f.get("format_id") or "0", "size": size, "ext": f.get("ext"), "codec": acodec,
                            "abr": f.get("abr") or 0, "tbr": f.get("tbr")})
 
     best_audio = max(audios, key=lambda a: a.get("abr") or 0) if audios else None
@@ -108,17 +150,20 @@ def pick_formats(info):
         if height in progressive:
             total = progressive[height]["size"]
             out.append({"format_spec": progressive[height]["id"], "kind": "video", "height": height,
+                        "protocol": progressive[height].get("proto", ""),
                         "label": (f"{height}p" if height else "Original"), "container": progressive[height]["ext"], "codec": progressive[height]["codec"],
                         "fps": progressive[height]["fps"], "size_bytes": total, "size_text": human_size(total),
                         "needs_merge": False})
         else:
             total = (v["size"] or 0) + ((best_audio or {}).get("size") or 0) or None
             out.append({"format_spec": f"{v['id']}+{best_audio['id']}" if best_audio else v["id"], "kind": "video",
+                        "protocol": v.get("proto", ""),
                         "height": height, "label": (f"{height}p" if height else "Original"), "container": "mp4", "codec": v["codec"],
                         "fps": v["fps"], "size_bytes": total, "size_text": human_size(total),
                         "needs_merge": bool(best_audio)})
     if best_audio:
-        out.append({"format_spec": best_audio["id"], "kind": "audio", "height": 0, "label": "Audio only",
+        out.append({"format_spec": best_audio["id"], "kind": "audio", "height": 0,
+                    "protocol": best_audio.get("proto", ""), "label": "Audio only",
                     "container": best_audio["ext"], "codec": best_audio["codec"], "fps": None,
                     "size_bytes": best_audio["size"], "size_text": human_size(best_audio["size"]),
                     "needs_merge": False})
@@ -162,16 +207,45 @@ def root():
 @app.get("/api/probe")
 def api_probe(url: str = Query(..., min_length=8)):
     started = time.time()
+    host = urllib.parse.urlparse(url).netloc.lower()
+    if "youtube.com" in host or "youtu.be" in host:
+        return JSONResponse(status_code=200, content={
+            "ok": False, "error_code": "blocked",
+            "error": "YouTube cloud server se nahi khulta. App ise phone engine se kholta hai."})
+
+    info = None
+    error = ""
     try:
         info = probe(url)
     except Exception as e:
-        return JSONResponse(status_code=200, content={"ok": False, "error": friendly_error(str(e))})
+        error = str(e)
+        low = error.lower()
+        if "keyerror" in low and "title" in low:
+            # a page with no <title> must not kill the scan
+            try:
+                with yt_dlp.YoutubeDL(dict(BASE_OPTS, ignoreerrors=True)) as ydl:
+                    info = ydl.extract_info(url, download=False, process=False)
+            except Exception:
+                info = None
+
+    if info is None:
+        d = direct_result(url)
+        if d:
+            return d
+        return JSONResponse(status_code=200, content=classify(error, url))
+
     formats = fill_sizes(info, pick_formats(info))
     if not formats:
-        return JSONResponse(status_code=200, content={"ok": False, "error": "No downloadable formats were found for this link."})
+        d = direct_result(url)
+        if d:
+            return d
+        return JSONResponse(status_code=200, content={
+            "ok": False, "error_code": "webpage",
+            "error": "Is page par koi video nahi mila. Browser mein kholkar check karein."})
+
     return {
         "ok": True,
-        "title": info.get("title") or "Untitled",
+        "title": info.get("title") or info.get("id") or host or "Video",
         "duration": info.get("duration"),
         "duration_text": fmt_duration(info.get("duration")),
         "thumbnail": info.get("thumbnail"),
@@ -182,6 +256,20 @@ def api_probe(url: str = Query(..., min_length=8)):
         "formats": formats,
         "took_ms": int((time.time() - started) * 1000),
     }
+
+
+def classify(error, url):
+    low = (error or "").lower()
+    if "404" in low or "not found" in low:
+        return {"ok": False, "error_code": "notfound",
+                "error": "Ye link nahi mila (404). Link dobara check karein."}
+    if "sign in" in low or "login" in low or "private" in low:
+        return {"ok": False, "error_code": "login",
+                "error": "Ye link login maangta hai. App sirf public links ke liye hai."}
+    if "unsupported url" in low or "no video" in low:
+        return {"ok": False, "error_code": "webpage",
+                "error": "Ye link ek webpage hai, video page nahi. Browser mein kholkar check karein."}
+    return {"ok": False, "error_code": "error", "error": friendly_error(error)}
 
 
 def fmt_duration(sec):
@@ -199,6 +287,12 @@ def direct_url(info, spec):
         if f.get("format_id") == fid and f.get("url"):
             return f
     return None
+
+
+def is_hls(f):
+    proto = (f.get("protocol") or "").lower()
+    url = (f.get("url") or "").lower()
+    return "m3u8" in proto or "m3u8" in url or "hls" in proto
 
 
 def proxy_stream(media_url: str, request: Request, filename: Optional[str] = None):
@@ -261,6 +355,9 @@ def api_stream(url: str, format_spec: Optional[str] = None, height: int = 0, req
                     cand = f
     if cand is None:
         return JSONResponse(status_code=404, content={"ok": False, "error": "No single-file stream available. Use download."})
+    if is_hls(cand):
+        # hand the player the real playlist; its segments come straight from the CDN
+        return RedirectResponse(cand["url"], status_code=302)
     return proxy_stream(cand["url"], request)
 
 
@@ -281,7 +378,7 @@ def api_download(url: str, format_spec: str, kind: str = "video", request: Reque
     except Exception as e:
         return JSONResponse(status_code=502, content={"ok": False, "error": friendly_error(str(e))})
     f = direct_url(info, format_spec)
-    if f is not None and "+" not in format_spec:
+    if f is not None and "+" not in format_spec and not is_hls(f):
         ext = f.get("ext") or "mp4"
         return proxy_stream(f["url"], request, filename=safe_name(info, ext))
 
